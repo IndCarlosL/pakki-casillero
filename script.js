@@ -1948,9 +1948,12 @@ const app = {
                 <td>$${parseFloat(pre.value || 0).toFixed(2)}</td>
                 <td style="font-size:0.85rem;">${pre.deliveryCity || '—'}</td>
                 <td>${fileLink}</td>
-                <td>
+                <td style="white-space:nowrap; display:flex; gap:0.4rem;">
                     <button class="btn btn-primary btn-sm" onclick="app.loadPrealertIntoCheckin('${pre.id}')">
                         ✏️ Confirmar
+                    </button>
+                    <button class="btn btn-danger btn-sm" onclick="app.openAnularPrealert('${pre.id}')">
+                        🚫 Anular
                     </button>
                 </td>
             `;
@@ -2101,6 +2104,49 @@ const app = {
         this.closeModal('modal-checkin-confirm');
         this.showAlert(`Paquete <strong>${tracking}</strong> registrado en Bodega Miami. Liquidación calculada.`, 'success');
         this.renderAll();
+    },
+
+    openAnularPrealert: function(preId) {
+        document.getElementById('anular-prealert-id').value = preId;
+        document.getElementById('anular-observacion').value = '';
+        document.getElementById('anular-obs-error').style.display = 'none';
+        this.openModal('modal-anular-prealert');
+        setTimeout(() => document.getElementById('anular-observacion').focus(), 150);
+    },
+
+    confirmAnularPrealert: async function() {
+        const preId = document.getElementById('anular-prealert-id').value;
+        const obs = document.getElementById('anular-observacion').value.trim();
+        const errEl = document.getElementById('anular-obs-error');
+
+        if (!obs) {
+            errEl.style.display = 'block';
+            document.getElementById('anular-observacion').focus();
+            return;
+        }
+        errEl.style.display = 'none';
+
+        const btn = document.querySelector('#modal-anular-prealert .btn-danger');
+        if (btn) { btn.disabled = true; btn.textContent = 'Anulando...'; }
+
+        try {
+            const updates = { status: 'Anulada', observations: obs };
+            if (useSupabase) {
+                const { error } = await supabaseClient.from('prealerts').update(updates).eq('id', preId);
+                if (error) throw error;
+            }
+            const idx = (state.prealerts || []).findIndex(p => p.id === preId);
+            if (idx !== -1) Object.assign(state.prealerts[idx], updates);
+
+            this.closeModal('modal-anular-prealert');
+            this.showAlert('Prealerta anulada correctamente.', 'success');
+            this.renderAll();
+        } catch(e) {
+            errEl.textContent = `Error: ${e.message}`;
+            errEl.style.display = 'block';
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = 'Confirmar Anulación'; }
+        }
     },
 
     renderBillingList: function() {

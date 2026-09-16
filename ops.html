@@ -3243,6 +3243,29 @@ Miami, FL 33166</pre>
         </div>
     </div>
 
+    <!-- Modal: Anular Prealerta -->
+    <div class="modal-overlay" id="modal-anular-prealert" onclick="if(event.target===this) app.closeModal('modal-anular-prealert')">
+        <div class="modal-box" style="max-width:440px;">
+            <div class="modal-header">
+                <h3 style="color:var(--danger);">⚠️ Anular Prealerta</h3>
+                <button class="modal-close" onclick="app.closeModal('modal-anular-prealert')">&times;</button>
+            </div>
+            <div class="modal-body" style="display:flex; flex-direction:column; gap:1rem;">
+                <p style="font-size:0.85rem; color:var(--text-muted);">Esta acción marcará la prealerta como <strong>Anulada</strong>. Indica el motivo obligatoriamente.</p>
+                <input type="hidden" id="anular-prealert-id">
+                <div class="form-group">
+                    <label for="anular-observacion">Motivo de Anulación *</label>
+                    <textarea id="anular-observacion" rows="3" placeholder="Ej. Tracking incorrecto, solicitud duplicada, cliente canceló..." style="resize:vertical;"></textarea>
+                    <span id="anular-obs-error" style="display:none; color:var(--danger); font-size:0.8rem;">El motivo es obligatorio.</span>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" onclick="app.closeModal('modal-anular-prealert')">Cancelar</button>
+                <button class="btn btn-danger" onclick="app.confirmAnularPrealert()">Confirmar Anulación</button>
+            </div>
+        </div>
+    </div>
+
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
