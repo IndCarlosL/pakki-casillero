@@ -283,8 +283,12 @@ body {
 .metrics-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
-    gap: 1.25rem;
-    margin-bottom: 2.5rem;
+    gap: 1rem;
+    margin-bottom: 2rem;
+}
+
+.metrics-grid .card {
+    padding: 1rem 1.1rem;
 }
 
 .card {
@@ -335,16 +339,16 @@ body {
 }
 
 .metric-data h3 {
-    font-size: 0.85rem;
+    font-size: 0.78rem;
     color: var(--text-muted);
     text-transform: uppercase;
     letter-spacing: 0.5px;
-    margin-bottom: 0.5rem;
+    margin-bottom: 0.25rem;
 }
 
 .metric-data .value {
     font-family: var(--font-heading);
-    font-size: 1.75rem;
+    font-size: 1.45rem;
     font-weight: 700;
 }
 
@@ -365,8 +369,8 @@ body {
 }
 
 .metric-icon {
-    width: 48px;
-    height: 48px;
+    width: 40px;
+    height: 40px;
     border-radius: var(--radius-md);
     display: flex;
     align-items: center;
@@ -1405,7 +1409,7 @@ tr:hover td {
 /* Client Top Bar Banner */
 .client-info-bar {
     background-color: var(--primary-light);
-    border: 1px solid rgba(249, 115, 22, 0.15);
+    border: 1px solid var(--primary-border, rgba(249,115,22,0.15));
     padding: 1rem;
     border-radius: var(--radius-lg);
     margin-bottom: 2rem;
@@ -1514,3 +1518,50 @@ tr:hover td {
 .bodega-copy-btn:hover { background: var(--primary); color: #fff; }
 .bodega-copy-btn.copied { background: #22c55e; border-color: #22c55e; color: #fff; }
 
+
+/* ── City autocomplete ─────────────────────────────────────────── */
+.city-ac-wrap {
+    position: relative;
+}
+.city-ac-list {
+    position: absolute;
+    top: calc(100% + 2px);
+    left: 0;
+    right: 0;
+    z-index: 999;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.15);
+    list-style: none;
+    margin: 0;
+    padding: 0.25rem 0;
+    max-height: 200px;
+    overflow-y: auto;
+    display: none;
+}
+.city-ac-list.open { display: block; }
+.city-ac-list li {
+    padding: 0.5rem 0.9rem;
+    cursor: pointer;
+    font-size: 0.9rem;
+    color: var(--text-main);
+    border-radius: 4px;
+    transition: background 0.1s;
+}
+.city-ac-list li:hover,
+.city-ac-list li.ac-active {
+    background: var(--primary);
+    color: #fff;
+}
+
+/* ── Admin menu badge ──────────────────────────────────────────── */
+.menu-item a {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+@keyframes pulse-badge {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50%       { transform: scale(1.15); opacity: 0.85; }
+}

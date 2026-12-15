@@ -16,9 +16,34 @@ function openBase64File(dataUrl, fileName) {
     } catch(e) { alert('No se pudo abrir el archivo.'); }
 }
 
-function openPrealertFile(preId) {
+async function openPrealertFile(preId) {
     const pre = (state.prealerts || []).find(p => String(p.id) === String(preId));
-    if (pre && pre.invoiceFileData) openBase64File(pre.invoiceFileData, pre.invoiceFileName);
+    if (!pre) return;
+    // Archivo nuevo en Storage → abrir URL directo
+    if (pre.invoiceFileUrl) { window.open(pre.invoiceFileUrl, '_blank'); return; }
+    // Archivo viejo en base64 → cargar solo ese registro bajo demanda
+    if (useSupabase) {
+        const { data } = await supabaseClient.from('prealerts')
+            .select('invoiceFileData,invoiceFileName').eq('id', preId).single();
+        if (data?.invoiceFileData) openBase64File(data.invoiceFileData, data.invoiceFileName || pre.invoiceFileName);
+    } else if (pre.invoiceFileData) {
+        openBase64File(pre.invoiceFileData, pre.invoiceFileName);
+    }
+}
+
+async function uploadFileToStorage(file, folderPath) {
+    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const path = `${folderPath}/${Date.now()}_${safeName}`;
+    const { error } = await supabaseClient.storage.from('facturas').upload(path, file, {
+        contentType: file.type,
+        upsert: false
+    });
+    if (error) throw error;
+    const { data: urlData } = supabaseClient.storage.from('facturas').getPublicUrl(path);
+    return urlData.publicUrl;
+}
+async function uploadInvoiceToStorage(file, lockerCode) {
+    return uploadFileToStorage(file, `prealerts/${lockerCode}`);
 }
 
 // Sanitiza strings para inserción segura en innerHTML
@@ -72,7 +97,7 @@ function showShippingTypeInfo(type) {
 }
 
 function fmtCOP(usdVal) {
-    const trm = (state && state.settings && state.settings.trm) || 4000;
+    const trm = _liveTRM || (state && state.settings && state.settings.trm) || 4000;
     return `$${Math.round(usdVal * trm).toLocaleString('es-CO')} COP`;
 }
 
@@ -88,6 +113,23 @@ function toggleClientCarrierOther(sel) {
 // Supabase connection (same credentials as admin panel)
 const SUPABASE_URL = "https://uuaglghhsxbzhvbjzgky.supabase.co";
 const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InV1YWdsZ2hoc3hiemh2Ymp6Z2t5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODEyMDMxOTgsImV4cCI6MjA5Njc3OTE5OH0.WI317E3WbMLHcS8hFDYnIH8TjCjkL09G55lt3Qd7X6k";
+
+// ── Email service (misma URL que admin) ──
+const APPS_SCRIPT_EMAIL_URL = 'https://script.google.com/macros/s/AKfycbw_IOfmniGEnouhR8kiw9NImOr0QfexPnqMYvb2ZkPnEBisY-qLnjoqtyWd_GcZ064/exec';
+
+async function sendEmail(payload) {
+    if (!APPS_SCRIPT_EMAIL_URL) return;
+    try {
+        await fetch(APPS_SCRIPT_EMAIL_URL, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: { 'Content-Type': 'text/plain' },
+            body: JSON.stringify(payload)
+        });
+    } catch (e) {
+        console.warn('sendEmail error:', e);
+    }
+}
 
 let useSupabase = false;
 let supabaseClient = null;
@@ -177,28 +219,60 @@ const SEED_PACKAGES = [
     }
 ];
 
+// Muestra datos del caché local al instante mientras Supabase responde
+function _loadCachedStateClient() {
+    const saved = localStorage.getItem('pakki_locker_state_cache');
+    if (saved) {
+        try {
+            const cached = JSON.parse(saved);
+            if (cached.users)    state.users    = cached.users;
+            if (cached.prealerts) state.prealerts = cached.prealerts;
+            if (cached.packages)  state.packages  = cached.packages;
+            if (cached.purchaseRequests) state.purchaseRequests = cached.purchaseRequests;
+            if (cached.providers) state.providers = cached.providers;
+            if (cached.settings)  state.settings  = cached.settings;
+        } catch(e) {}
+    }
+}
+
 // Load state from Supabase or localStorage
+let _loadGlobalStateRunning = false;
 async function loadGlobalState() {
+    if (_loadGlobalStateRunning) return;
+    _loadGlobalStateRunning = true;
+    try {
     if (useSupabase) {
         try {
-            const { data: users } = await supabaseClient.from('users').select('*');
-            const { data: prealerts } = await supabaseClient.from('prealerts').select('*');
-            const { data: packages } = await supabaseClient.from('packages').select('*');
-            const { data: settings } = await supabaseClient.from('settings').select('*');
+            const lc = loggedUser ? loggedUser.lockerCode : null;
+            const { data: users } = await supabaseClient.from('users').select('*').eq('lockerCode', lc);
+            // Sin invoiceFileData — se carga solo cuando el cliente hace clic en "Ver"
+            const { data: prealerts } = await supabaseClient.from('prealerts')
+                .select('id,lockerCode,tracking,carrier,value,description,invoiceName,status,dateCreated,store,weightLbs,deliveryCity,shippingType,invoiceFileName,invoiceFileUrl,deliveryAddress,observations')
+                .eq('lockerCode', lc);
+            const { data: packages } = await supabaseClient.from('packages')
+                .select('id,lockerCode,tracking,status,carrier,description,weightLbs,lengthIn,widthIn,heightIn,value,dateReceived,invoiceStatus,domicilioCOP,freightOverride,handlingOverride,insuranceOverride,fuelOverride,taxOverride,paymentProofFileName,paymentProofFileUrl,store,outboundCarrier,outboundGuide')
+                .eq('lockerCode', lc);
+            const { data: settingsRow } = await supabaseClient.from('settings').select('*').eq('id','global').single();
 
             state.users = users || [];
             state.prealerts = prealerts || [];
             state.packages = packages || [];
-            if (settings && settings.length > 0) {
-                state.settings = settings.find(s => s.id === 'global') || settings[0];
-            }
+            if (settingsRow) state.settings = settingsRow;
 
-            // Load purchase requests from Supabase
-            const { data: purchaseRequests } = await supabaseClient.from('purchase_requests').select('*');
+            // Sin purchaseInvoiceFileData — se carga solo bajo demanda
+            const { data: purchaseRequests } = await supabaseClient.from('purchase_requests')
+                .select('id,lockerCode,clientName,dateCreated,status,url,productName,characteristics,quantity,store,estimatedWeightLbs,buyerName,deliveryCity,insure,purchaseInvoiceFileName,purchaseInvoiceDriveUrl,purchaseInvoiceDriveFileName,quoteAmount,quoteCommission,quoteTotal,quoteNotes,quoteDate,quoteStatus')
+                .eq('lockerCode', lc);
             state.purchaseRequests = purchaseRequests || [];
+            const { data: providers } = await supabaseClient.from('providers').select('*').order('nombre');
+            state.providers = providers || [];
+
+            // Guardar caché para carga instantánea
+            try { localStorage.setItem('pakki_locker_state_cache', JSON.stringify(state)); } catch(e) {}
             return;
         } catch (err) {
-            console.warn('Supabase error, falling back to localStorage:', err.message);
+            console.warn('Supabase error, manteniendo datos actuales:', err.message);
+            // NO limpiar state — mantener lo que ya hay visible
         }
     }
 
@@ -214,6 +288,7 @@ async function loadGlobalState() {
         state.purchaseRequests = [];
         saveGlobalState();
     }
+    } finally { _loadGlobalStateRunning = false; }
 }
 
 // Save state back to localStorage
@@ -223,8 +298,23 @@ function saveGlobalState() {
 
 const clientApp = {
     _registeringPrealert: false,
+    _autoRefreshTimer: null,
+    _startAutoRefresh: function() {
+        if (this._autoRefreshTimer) clearInterval(this._autoRefreshTimer);
+        setTimeout(() => {
+            this._autoRefreshTimer = setInterval(async () => {
+                if (!loggedUser || document.visibilityState === 'hidden') return;
+                await loadGlobalState();
+                this.renderAll();
+            }, 2 * 60 * 1000); // 2 minutos
+        }, 90 * 1000); // espera 90s antes del primer disparo
+    },
+    _stopAutoRefresh: function() {
+        if (this._autoRefreshTimer) { clearInterval(this._autoRefreshTimer); this._autoRefreshTimer = null; }
+    },
     init: async function() {
         await loadGlobalState();
+        _liveTRM = await getLiveTRM();
         this.setupAuth();
         this.setupNavigation();
         this.setupEventListeners();
@@ -232,7 +322,6 @@ const clientApp = {
         const options = { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' };
         document.getElementById('client-current-date').textContent = new Date().toLocaleDateString('es-ES', options);
 
-        // Load official TRM
         loadTRM('client-trm-display');
     },
 
@@ -263,6 +352,7 @@ const clientApp = {
         document.getElementById('login-section').style.display = 'none';
         document.getElementById('app-section').style.display = 'grid';
         document.body.className = '';
+        this._startAutoRefresh();
         
         // Populate profile info
         document.getElementById('client-name').textContent = loggedUser.name;
@@ -305,6 +395,16 @@ const clientApp = {
             } else if (tabId === 'tab-client-prealerts') {
                 headerTitle.textContent = "Crear Prealerta";
                 headerSub.textContent = "Notifica la llegada de compras pendientes a la bodega en Miami.";
+                // Pre-cargar ciudad y dirección del usuario
+                if (loggedUser) {
+                    const cityEl = document.getElementById('cprealert-city');
+                    const addrEl = document.getElementById('cprealert-delivery-address');
+                    if (cityEl && loggedUser.city) cityEl.value = loggedUser.city;
+                    if (addrEl && !addrEl.value && loggedUser.address) addrEl.value = loggedUser.address;
+                }
+                initCityAutocomplete();
+                initOfficePickupCheckbox();
+                renderShippingTypeCards();
             } else if (tabId === 'tab-client-packages') {
                 headerTitle.textContent = "Mis Paquetes";
                 headerSub.textContent = "Rastrea la ubicación y estado de transporte de tus paquetes en tiempo real.";
@@ -471,7 +571,7 @@ const clientApp = {
                             padding:0.7rem 1rem; font-size:0.78rem; color:#166534; text-align:left; margin-bottom:1.25rem;">
                     📍 <strong>Tu dirección en Miami:</strong><br>
                     ${shortName} / ${lockerCode}<br>
-                    8400 NW 25th Street, Suite 100 · Doral, FL 33198 · Tel: +1 (305) 555-0199
+                    ${(() => { const p = (state.providers || []).find(x => (x.alias||'').toLowerCase().includes('express')); return p && p.direccion ? p.direccion : '8524 NW 61st ST, Suite 105 · Miami, FL 33195'; })()}
                 </div>
 
                 <a href="index.html" class="btn btn-primary" style="width:100%; display:block;">
@@ -521,6 +621,7 @@ const clientApp = {
     },
 
     logout: function() {
+        this._stopAutoRefresh();
         sessionStorage.removeItem('pakki_logged_user');
         loggedUser = null;
         this.showLogin();
@@ -529,27 +630,44 @@ const clientApp = {
     // Invoicing calculations
     calculatePackageInvoicing: function(pkg) {
         const s = state.settings;
-        const volWeight = (pkg.lengthIn * pkg.widthIn * pkg.heightIn) / 166;
-        const volWeightRounded = parseFloat(volWeight.toFixed(2));
-        
-        const chargeableWeight = Math.max(pkg.weightLbs, volWeightRounded);
-        const freightCost = chargeableWeight * s.baseRatePerLb;
-        const insuranceCost = pkg.value * (s.insurancePercent / 100);
-        const fuelSurchargeCost = freightCost * (s.fuelSurchargePercent / 100);
-        const taxCost = pkg.value >= s.vatThresholdUsd ? (pkg.value * (s.vatPercent / 100)) : 0;
-        const handlingFee = s.handlingFee;
-        
-        const grandTotal = freightCost + insuranceCost + fuelSurchargeCost + taxCost + handlingFee;
-        
+
+        const volWeight = parseFloat(((pkg.lengthIn * pkg.widthIn * pkg.heightIn) / 166).toFixed(2));
+        const chargeableWeight = parseFloat((pkg.weightLbs || 0).toFixed(2));
+
+        const primeraLbRate   = s.cotizFletePrimeraLb   || 5;
+        const adicionalLbRate = s.cotizFleteAdicionalLb  || 3.50;
+        const w = chargeableWeight;
+        const freightCalc = w <= 0 ? 0
+            : w <= 1 ? primeraLbRate
+            : primeraLbRate + (w - 1) * adicionalLbRate;
+
+        const insuranceCalc = 0;
+        const fuelCalc = 0;
+        const handlingCalc = 0;
+
+        const ivaPercent     = s.cotizIvaPercent     !== undefined ? s.cotizIvaPercent     : 19;
+        const arancelPercent = s.cotizArancelPercent !== undefined ? s.cotizArancelPercent : 10;
+        const aplicaImpuestos = pkg.value >= (s.vatThresholdUsd || 200);
+        const taxCalc = aplicaImpuestos ? pkg.value * ((ivaPercent + arancelPercent) / 100) : 0;
+
+        const freight  = pkg.freightOverride   != null ? pkg.freightOverride   : parseFloat(freightCalc.toFixed(2));
+        const insurance= pkg.insuranceOverride != null ? pkg.insuranceOverride : parseFloat(insuranceCalc.toFixed(2));
+        const fuel     = pkg.fuelOverride      != null ? pkg.fuelOverride      : parseFloat(fuelCalc.toFixed(2));
+        const tax      = pkg.taxOverride       != null ? pkg.taxOverride       : parseFloat(taxCalc.toFixed(2));
+        const handling = pkg.handlingOverride  != null ? pkg.handlingOverride  : parseFloat(handlingCalc.toFixed(2));
+
+        const grandTotal = freight + insurance + fuel + tax + handling;
+
         return {
-            volWeight: volWeightRounded,
-            chargeableWeight: parseFloat(chargeableWeight.toFixed(2)),
-            freight: parseFloat(freightCost.toFixed(2)),
-            insurance: parseFloat(insuranceCost.toFixed(2)),
-            fuel: parseFloat(fuelSurchargeCost.toFixed(2)),
-            tax: parseFloat(taxCost.toFixed(2)),
-            handling: parseFloat(handlingFee.toFixed(2)),
-            total: parseFloat(grandTotal.toFixed(2))
+            volWeight, chargeableWeight,
+            primeraLbRate, adicionalLbRate,
+            freight:   parseFloat(freight.toFixed(2)),
+            insurance: parseFloat(insurance.toFixed(2)),
+            fuel:      parseFloat(fuel.toFixed(2)),
+            tax:       parseFloat(tax.toFixed(2)),
+            handling:  parseFloat(handling.toFixed(2)),
+            total:     parseFloat(grandTotal.toFixed(2)),
+            aplicaImpuestos, ivaPercent, arancelPercent
         };
     },
 
@@ -561,6 +679,25 @@ const clientApp = {
         this.renderPackages();
         this.renderBilling();
         this.renderMyPurchaseRequests();
+        this._applyInputSanitization();
+    },
+
+    // Permite solo caracteres seguros en todos los campos de texto del módulo cliente
+    _applyInputSanitization: function() {
+        const ALLOWED = /[^a-zA-ZáéíóúÁÉÍÓÚñÑüÜ0-9\s\-\+\.#\$=_\/,@]/g;
+        document.querySelectorAll('input[type="text"], input[type="email"], textarea')
+            .forEach(el => {
+                if (el.dataset.sanitized) return;
+                el.dataset.sanitized = '1';
+                el.addEventListener('input', function() {
+                    const pos = this.selectionStart;
+                    const cleaned = this.value.replace(ALLOWED, '');
+                    if (cleaned !== this.value) {
+                        this.value = cleaned;
+                        try { this.setSelectionRange(pos - 1, pos - 1); } catch(e) {}
+                    }
+                });
+            });
     },
 
     renderDashboard: function() {
@@ -579,18 +716,43 @@ const clientApp = {
             : nameParts[0] || '';
         const esCorp = loggedUser.clientType === 'corporativo';
 
-        // Pakki Express — siempre visible
-        const expressBlock = document.getElementById('cl-express-address');
-        if (expressBlock) {
-            expressBlock.innerHTML = `<strong>${shortName} [${loggedUser.lockerCode}]</strong>\n8524 NW 61st ST, Suite 105\nMiami, FL 33166`;
-        }
-
-        // Pakki Business — solo para corporativos
-        const businessCard = document.getElementById('cl-business-card');
-        const businessBlock = document.getElementById('cl-business-address');
-        if (businessCard) businessCard.style.display = esCorp ? 'flex' : 'none';
-        if (businessBlock && esCorp) {
-            businessBlock.innerHTML = `<strong>${shortName} [${loggedUser.lockerCode}]</strong>\n7128 NW 52nd ST\nMiami, FL 33166`;
+        // Bodegas — render dinámico desde providers (activos, Business solo corporativos)
+        const clBodegasGrid = document.getElementById('cl-bodegas-grid');
+        if (clBodegasGrid) {
+            const FLAG_MAP = { 'estados unidos':'🇺🇸','usa':'🇺🇸','españa':'🇪🇸','spain':'🇪🇸','canadá':'🇨🇦','canada':'🇨🇦','china':'🇨🇳','colombia':'🇨🇴' };
+            const getFlag = p => { const k = (p.pais||'').toLowerCase(); for (const [key,f] of Object.entries(FLAG_MAP)) { if (k.includes(key)) return f; } return '🌎'; };
+            const activeProviders = (state.providers || [])
+                .filter(p => p.estado === 'activo')
+                .filter(p => {
+                    const isBusiness = (p.alias||'').toLowerCase().includes('business');
+                    return isBusiness ? esCorp : true;
+                });
+            clBodegasGrid.innerHTML = activeProviders.map(p => {
+                const flag = getFlag(p);
+                const ciudad = [p.ciudad, p.pais].filter(Boolean).join(' — ');
+                const addressContent = p.direccion
+                    ? `<strong>${shortName} [${loggedUser.lockerCode}]</strong>\n${p.direccion}`
+                    : 'Dirección pendiente de confirmar.';
+                return `
+                <div class="bodega-card" style="background:linear-gradient(135deg,#1a1f2e 0%,#0f172a 100%); border:1.5px solid #FF6B2C; color:#f1f5f9;">
+                    <div class="bodega-card-header">
+                        <span class="bodega-flag">${flag}</span>
+                        <div>
+                            <div class="bodega-title" style="color:#fff;">${p.alias || p.nombre}</div>
+                            <div class="bodega-subtitle" style="color:#FF6B2C; font-weight:600;">${ciudad || 'Por confirmar'}</div>
+                        </div>
+                    </div>
+                    <pre class="bodega-address" style="background:rgba(255,107,44,0.1); border:1px solid rgba(255,107,44,0.3); color:#f1f5f9;">${addressContent}</pre>
+                    <div style="margin-top:0.6rem; font-size:0.75rem; color:#94a3b8; display:flex; flex-direction:column; gap:0.2rem;">
+                        <span>⚠️ Incluye tu código de casillero al lado de tu nombre.</span>
+                        <span>🚚 Prealerta el tracking para agilizar el despacho.</span>
+                    </div>
+                    ${p.direccion
+                        ? `<button class="bodega-copy-btn" onclick="copyBodegaAddressClient(this)" style="margin-top:0.75rem; background:#FF6B2C; color:#fff; border-color:#FF6B2C;">Copiar Dirección</button>`
+                        : `<button class="bodega-copy-btn" disabled style="margin-top:0.75rem; opacity:0.4; cursor:not-allowed; background:#FF6B2C; color:#fff; border-color:#FF6B2C;">Próximamente</button>`
+                    }
+                </div>`;
+            }).join('');
         }
 
         const waBtn = document.getElementById('whatsapp-fab');
@@ -617,7 +779,7 @@ const clientApp = {
                 unpaidTotal += pricing.total;
             }
         });
-        const trm = state.settings.trm || 4000;
+        const trm = _liveTRM || state.settings.trm || 4000;
         document.getElementById('cmetric-billing-due').innerHTML = `$${unpaidTotal.toFixed(2)} USD<br><small style="font-size:0.7em; opacity:0.8; font-weight:500;">≈ $${Math.round(unpaidTotal * trm).toLocaleString('es-CO')} COP</small>`;
 
         // Dashboard short list of packages
@@ -668,13 +830,17 @@ const clientApp = {
             card.style.padding = '1rem';
             card.style.borderLeft = `4px solid ${pre.status === 'Pendiente' ? 'var(--warning)' : 'var(--success)'}`;
             
-            const fileLink = pre.invoiceFileData
+            const fileLink = (pre.invoiceFileUrl || pre.invoiceFileName)
                 ? `<a href="#" onclick="openPrealertFile('${pre.id}');return false;" style="color:var(--primary); font-weight:600;">📎 ${pre.invoiceFileName || 'Ver soporte'}</a>`
                 : '<span style="color:var(--text-muted);">Sin soporte</span>';
 
+            const preShortId = '#' + String(pre.id || '').slice(-6).toUpperCase();
             card.innerHTML = `
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.5rem;">
-                    <span class="badge ${statusBadge}">${pre.status}</span>
+                    <div style="display:flex; align-items:center; gap:0.5rem;">
+                        <span class="badge ${statusBadge}">${pre.status}</span>
+                        <span style="font-size:0.72rem; color:var(--text-muted); font-family:monospace;">${preShortId}</span>
+                    </div>
                     <span style="font-size:0.75rem; color:var(--text-muted);">${pre.dateCreated}</span>
                 </div>
                 <h4 style="font-size:0.9rem; font-family:var(--font-heading); margin-bottom:0.4rem;">Tracking: ${pre.tracking}</h4>
@@ -685,6 +851,12 @@ const clientApp = {
                     <p><strong>Ciudad entrega:</strong> ${pre.deliveryCity || '—'} &nbsp;|&nbsp; <strong>Tipo envío:</strong> ${pre.shippingType ? `<span style="color:${pre.shippingType==='Corporativo'?'var(--secondary)':'var(--primary)'}; font-weight:600;">${pre.shippingType}</span>` : '—'}</p>
                     <p><strong>Soporte:</strong> ${fileLink}</p>
                 </div>
+                ${pre.status === 'Pendiente' ? `
+                <div style="display:flex; gap:0.5rem; margin-top:0.6rem; padding-top:0.6rem; border-top:1px solid var(--border-color);">
+                    <button class="btn btn-secondary btn-sm" onclick="clientApp.openEditPrealert('${pre.id}')">✏️ Editar</button>
+                    <button class="btn btn-sm" style="background:var(--danger,#ef4444); color:#fff; border:none;"
+                        onclick="clientApp.handleDeletePrealert('${pre.id}')">🗑 Eliminar</button>
+                </div>` : ''}
             `;
             container.appendChild(card);
         });
@@ -719,6 +891,11 @@ const clientApp = {
         const deliveryCity = document.getElementById('cprealert-city').value;
         const deliveryAddress = document.getElementById('cprealert-delivery-address').value.trim();
         const shippingType = document.getElementById('cprealert-shipping-type').value;
+        if (!shippingType) {
+            alert('Por favor selecciona la dirección de envío en Miami (elige cuál dirección usaste).');
+            document.getElementById('shipping-type-cards').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            return;
+        }
 
         if (value > 2000) {
             alert('⚠️ El Valor Declarado supera los $2,000 USD.\n\nEste envío requiere un cambio de modalidad. Por favor comunícate con Pakki para asistirte.');
@@ -731,22 +908,32 @@ const clientApp = {
             return;
         }
 
-        // Handle file upload (convert to base64)
+        // Handle file upload → Supabase Storage / base64 fallback
         let invoiceFileName = '';
+        let invoiceFileUrl = '';
         let invoiceFileData = '';
         const fileInput = document.getElementById('cprealert-file');
         if (fileInput && fileInput.files[0]) {
             const file = fileInput.files[0];
-            if (file.size > 3 * 1024 * 1024) {
-                this.showAlert('El archivo supera el límite de 3 MB. Elige un archivo más pequeño.', 'warning');
+            if (file.size > 5 * 1024 * 1024) {
+                this.showAlert('El archivo supera el límite de 5 MB. Elige un archivo más pequeño.', 'warning');
                 return;
             }
             invoiceFileName = file.name;
-            invoiceFileData = await new Promise(resolve => {
-                const reader = new FileReader();
-                reader.onload = e => resolve(e.target.result);
-                reader.readAsDataURL(file);
-            });
+            if (useSupabase) {
+                try {
+                    invoiceFileUrl = await uploadInvoiceToStorage(file, loggedUser.lockerCode);
+                } catch (err) {
+                    this.showAlert(`Error al subir el archivo: ${err.message}`, 'danger');
+                    return;
+                }
+            } else {
+                invoiceFileData = await new Promise(resolve => {
+                    const reader = new FileReader();
+                    reader.onload = e => resolve(e.target.result);
+                    reader.readAsDataURL(file);
+                });
+            }
         }
 
         // Reload from Supabase before checking duplicates
@@ -758,7 +945,9 @@ const clientApp = {
             return;
         }
 
-        const todayStr = new Date().toISOString().split('T')[0];
+        const _now = new Date();
+        const _pad = n => String(n).padStart(2, '0');
+        const todayStr = `${_now.getFullYear()}-${_pad(_now.getMonth()+1)}-${_pad(_now.getDate())} ${_pad(_now.getHours())}:${_pad(_now.getMinutes())}`;
 
         const newPre = {
             id: `pre_${Date.now()}`,
@@ -773,7 +962,8 @@ const clientApp = {
             deliveryAddress,
             shippingType,
             invoiceFileName,
-            invoiceFileData,
+            invoiceFileUrl,
+            invoiceFileData: useSupabase ? undefined : invoiceFileData,
             status: "Pendiente",
             dateCreated: todayStr
         };
@@ -791,6 +981,7 @@ const clientApp = {
         }
 
         this.showAlert(`Prealerta para tracking <strong>${tracking}</strong> creada con éxito.`, 'success');
+        if (loggedUser && loggedUser.email) sendEmail({ tipo: 'prealerta', email: loggedUser.email, nombre: loggedUser.name, lockerCode: loggedUser.lockerCode, tracking, store, description, value: value || 0, city: deliveryCity });
         document.getElementById('form-client-prealert').reset();
         toggleClientCarrierOther(carrierSel);
 
@@ -904,7 +1095,7 @@ const clientApp = {
                 <td>$${pkg.value.toFixed(2)}<br><small style="color:var(--text-muted); font-size:0.78rem;">${fmtCOP(pkg.value)}</small></td>
                 <td>$${pricing.freight.toFixed(2)}</td>
                 <td>$${(pricing.tax + pricing.insurance).toFixed(2)}</td>
-                <td><strong style="color:var(--secondary); font-size:0.95rem;">$${pricing.total.toFixed(2)} USD</strong><br><small style="color:var(--text-muted); font-size:0.78rem;">${fmtCOP(pricing.total)}</small></td>
+                <td><strong style="color:var(--secondary); font-size:0.95rem;">$${pricing.total.toFixed(2)} USD${pkg.domicilioCOP ? `<br><small style="color:var(--warning); font-size:0.75rem;">+ $${Math.round(pkg.domicilioCOP).toLocaleString('es-CO')} COP dom.</small>` : ''}</strong><br><small style="color:var(--text-muted); font-size:0.78rem;">${pkg.domicilioCOP ? '$'+(Math.round(pricing.total * (_liveTRM || (state.settings && state.settings.trm) || 4000)) + Math.round(pkg.domicilioCOP)).toLocaleString('es-CO')+' COP' : fmtCOP(pricing.total)}</small></td>
                 <td><span class="badge ${statusBadge}">${pkg.invoiceStatus || 'Pendiente'}</span></td>
                 <td>
                     <button class="btn btn-secondary btn-sm" onclick="clientApp.viewInvoiceDetail('${pkg.id}')">Ver Prefactura</button>
@@ -982,31 +1173,39 @@ const clientApp = {
                     <h5 class="invoice-section-title">Detalle del Cobro</h5>
                     <div class="invoice-total-section">
                         <div class="invoice-total-row">
-                            <span>Flete Base (${calc.chargeableWeight} Lbs &times; $${s.baseRatePerLb.toFixed(2)} USD):</span>
+                            <span>Flete (${calc.chargeableWeight <= 1 ? '1ª Lb $'+calc.primeraLbRate.toFixed(2) : '1ª Lb $'+calc.primeraLbRate.toFixed(2)+' + '+(calc.chargeableWeight-1).toFixed(0)+' Lbs × $'+calc.adicionalLbRate.toFixed(2)}):</span>
                             <span>$${calc.freight.toFixed(2)} <small style="display:block; color:var(--text-muted); font-size:0.82em;">${fmtCOP(calc.freight)}</small></span>
                         </div>
+                        ${calc.insurance > 0 ? `
+                        <div class="invoice-total-row">
+                            <span>Seguro Comercial:</span>
+                            <span>$${calc.insurance.toFixed(2)} <small style="display:block; color:var(--text-muted); font-size:0.82em;">${fmtCOP(calc.insurance)}</small></span>
+                        </div>` : ''}
+                        ${calc.fuel > 0 ? `
+                        <div class="invoice-total-row">
+                            <span>Recargo Combustible:</span>
+                            <span>$${calc.fuel.toFixed(2)} <small style="display:block; color:var(--text-muted); font-size:0.82em;">${fmtCOP(calc.fuel)}</small></span>
+                        </div>` : ''}
+                        ${calc.handling > 0 ? `
                         <div class="invoice-total-row">
                             <span>Manejo Bodega:</span>
                             <span>$${calc.handling.toFixed(2)} <small style="display:block; color:var(--text-muted); font-size:0.82em;">${fmtCOP(calc.handling)}</small></span>
-                        </div>
+                        </div>` : ''}
                         <div class="invoice-total-row">
-                            <span>Seguro Comercial (${s.insurancePercent}%):</span>
-                            <span>$${calc.insurance.toFixed(2)} <small style="display:block; color:var(--text-muted); font-size:0.82em;">${fmtCOP(calc.insurance)}</small></span>
-                        </div>
-                        <div class="invoice-total-row">
-                            <span>Recargo Combustible (${s.fuelSurchargePercent}%):</span>
-                            <span>$${calc.fuel.toFixed(2)} <small style="display:block; color:var(--text-muted); font-size:0.82em;">${fmtCOP(calc.fuel)}</small></span>
-                        </div>
-                        <div class="invoice-total-row">
-                            <span>IVA Aduana (${s.vatPercent}% ${pkg.value >= s.vatThresholdUsd ? '≥ $200' : 'Exento < $200'}):</span>
+                            <span>IVA + Arancel (${calc.aplicaImpuestos ? calc.ivaPercent+'+'+calc.arancelPercent+'% del valor' : 'Exento < $'+(s.vatThresholdUsd||200)}):</span>
                             <span>$${calc.tax.toFixed(2)} <small style="display:block; color:var(--text-muted); font-size:0.82em;">${fmtCOP(calc.tax)}</small></span>
                         </div>
+                        ${pkg.domicilioCOP ? `
+                        <div class="invoice-total-row">
+                            <span>Domicilio (cobro local):</span>
+                            <span><strong>$${Math.round(pkg.domicilioCOP).toLocaleString('es-CO')} COP</strong></span>
+                        </div>` : ''}
                         <div class="invoice-total-row grand-total">
                             <span>TOTAL NETO A PAGAR:</span>
-                            <span>$${calc.total.toFixed(2)} USD<br><span style="font-size:0.88em;">${fmtCOP(calc.total)}</span></span>
+                            <span>$${calc.total.toFixed(2)} USD<br><span style="font-size:0.88em;">${pkg.domicilioCOP ? `$${(Math.round(calc.total * (_liveTRM || s.trm || 4000)) + Math.round(pkg.domicilioCOP)).toLocaleString('es-CO')} COP <small style="font-weight:400; display:block;">${fmtCOP(calc.total)} flete + $${Math.round(pkg.domicilioCOP).toLocaleString('es-CO')} domicilio</small>` : fmtCOP(calc.total)}</span></span>
                         </div>
                     </div>
-                    <p style="font-size:0.7rem; color:var(--text-muted); margin-top:0.75rem;">TRM aplicada: $${(s.trm||4000).toLocaleString('es-CO')} COP/USD</p>
+                    <p style="font-size:0.7rem; color:var(--text-muted); margin-top:0.75rem;">TRM aplicada: $${(_liveTRM || s.trm || 4000).toLocaleString('es-CO')} COP/USD · TRM del día</p>
                 </div>
             </div>
         `;
@@ -1216,7 +1415,7 @@ const clientApp = {
         const incluyeDomicilio = document.getElementById('cl-cot-chk-domicilio').checked;
         const incluyeServicio = document.getElementById('cl-cot-chk-servicio').checked;
         const s = state.settings || {};
-        const trm = s.trm || 4000;
+        const trm = _liveTRM || s.trm || 4000;
         const seguroPercent = s.cotizSeguroPercent || 2;
         const domicilioUsd = s.cotizDomicilioUsd || 4;
         const servicioPercent = s.cotizServicioCompraPercent || 5;
@@ -1250,7 +1449,8 @@ const clientApp = {
 
         const seguro = incluyeSeguro ? valorUsd * (seguroPercent / 100) : 0;
         const domicilio = incluyeDomicilio ? domicilioUsd : 0;
-        const servicio = incluyeServicio ? valorUsd * (servicioPercent / 100) : 0;
+        const servicioMin = s.cotizServicioCompraMin || 5;
+        const servicio = incluyeServicio ? Math.max(valorUsd * (servicioPercent / 100), servicioMin) : 0;
         const totalUsd = flete + iva + arancel + seguro + domicilio + servicio + otrosCargos;
 
         return { valorUsd, pesoLbs, otrosCargos, trm, flete, fleteLabel, iva, arancel, seguro, seguroPercent, domicilio, domicilioUsd, servicio, servicioPercent, totalUsd, modoTexto, incluyeSeguro, incluyeDomicilio, incluyeServicio };
@@ -1308,7 +1508,7 @@ const clientApp = {
             { label: `IVA (${s.cotizIvaPercent||19}% del valor declarado)`, usd: d.iva, mostrar: d.iva > 0 },
             { label: `Arancel (${s.cotizArancelPercent||10}% del valor declarado)`, usd: d.arancel, mostrar: d.arancel > 0 },
             { label: `Seguro (${d.seguroPercent}% del valor declarado)`, usd: d.seguro, mostrar: d.incluyeSeguro },
-            { label: `Servicio de Compra (${d.servicioPercent}%)`, usd: d.servicio, mostrar: d.incluyeServicio },
+            { label: `Comisión de Compra (${d.servicioPercent}% del valor del artículo)`, usd: d.servicio, mostrar: d.incluyeServicio },
             { label: `Domicilio (cargo fijo $${d.domicilioUsd.toFixed(2)} USD)`, usd: d.domicilio, mostrar: d.incluyeDomicilio },
             { label: 'Otros Cargos', usd: d.otrosCargos, mostrar: d.otrosCargos > 0 },
         ];
@@ -1329,10 +1529,33 @@ const clientApp = {
 
         html += `
                 <div class="cot-total-row grand-total">
-                    <span>TOTAL ESTIMADO</span>
+                    <span>TOTAL LOGÍSTICO</span>
                     <span>$${d.totalUsd.toFixed(2)} USD</span>
                     <span>$${Math.round(d.totalUsd * trm).toLocaleString('es-CO')} COP</span>
+                </div>`;
+
+        if (d.incluyeServicio) {
+            const totalConArticulo = d.totalUsd + d.valorUsd;
+            html += `
+                <div class="cot-total-row" style="border-top:2px dashed var(--primary); margin-top:0.4rem; padding-top:0.5rem;">
+                    <span>Valor del artículo</span>
+                    <span>${fmtUsd(d.valorUsd)}</span>
+                    <span>${fmtCop(d.valorUsd)}</span>
                 </div>
+                <div class="cot-total-row grand-total" style="background:var(--primary); color:#fff; border-radius:8px; padding:0.6rem 0.75rem; margin-top:0.25rem;">
+                    <span>TOTAL PARA COMPRA</span>
+                    <span>$${totalConArticulo.toFixed(2)} USD</span>
+                    <span>$${Math.round(totalConArticulo * trm).toLocaleString('es-CO')} COP</span>
+                </div>
+                <div style="margin-top:0.6rem; padding:0.6rem 0.75rem; background:#fef9c3; border:1px solid #fde047; border-radius:8px; font-size:0.8rem; color:#713f12; line-height:1.5;">
+                    💡 <strong>Para que Pakki realice tu compra debes tener disponibles:</strong><br>
+                    Valor del artículo <strong>($${d.valorUsd.toFixed(2)} USD)</strong> + Comisión de compra <strong>($${d.servicio.toFixed(2)} USD)</strong>
+                    = <strong>$${(d.valorUsd + d.servicio).toFixed(2)} USD</strong> que debes transferir a Pakki.<br>
+                    <span style="font-size:0.75rem; opacity:0.8;">Los cargos logísticos se cobran por separado al momento de la entrega.</span>
+                </div>`;
+        }
+
+        html += `
             </div>
             <p style="font-size:0.75rem; color:var(--text-muted); margin-top:1rem; padding:0 0.5rem;">
                 * Estimado basado en valor declarado de <strong>$${d.valorUsd.toFixed(2)} USD</strong> y peso de <strong>${d.pesoLbs} Lbs</strong>. Los valores finales pueden variar.
@@ -1449,6 +1672,25 @@ document.querySelectorAll('.menu-item a').forEach(link => {
     if (span) link.setAttribute('data-label', span.textContent.trim());
 });
 
+// TRM live cacheada al iniciar
+let _liveTRM = null;
+
+async function getLiveTRM() {
+    try {
+        const res = await fetch(
+            'https://www.datos.gov.co/resource/32sa-8pi3.json?$limit=1&$order=vigenciadesde+DESC',
+            { headers: { 'Accept': 'application/json' } }
+        );
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        if (data && data.length > 0 && data[0].valor) {
+            const trm = parseFloat(data[0].valor);
+            return Math.ceil((trm + 300) / 100) * 100;
+        }
+    } catch (e) { /* silencioso */ }
+    return (state && state.settings && state.settings.trm) || 4000;
+}
+
 async function loadTRM(spanId) {
     const el = document.getElementById(spanId);
     if (!el) return;
@@ -1487,3 +1729,1514 @@ function copyBodegaAddressClient(btn) {
         setTimeout(() => { btn.textContent = 'Copiar Dirección'; btn.classList.remove('copied'); }, 2000);
     });
 }
+
+
+// ── City autocomplete ──────────────────────────────────────────────────────
+const COLOMBIA_CITIES = [
+  "Abejorral",
+  "Abriaquí",
+  "Acacías",
+  "Acandí",
+  "Acapulco",
+  "Acevedo",
+  "Achí",
+  "Agrado",
+  "Agua Bonita",
+  "Agua de Dios",
+  "Aguachica",
+  "Aguaclara",
+  "Aguada",
+  "Aguadas",
+  "Aguas Blancas",
+  "Aguazul",
+  "Agustín Codazzi",
+  "Aipe",
+  "Albán",
+  "Albania",
+  "Alcalá",
+  "Aldana",
+  "Alejandría",
+  "Algarrobo",
+  "Algeciras",
+  "Almaguer",
+  "Almeida",
+  "Alpujarra",
+  "Altamira",
+  "Altaquer",
+  "Alto Tablazo",
+  "Alvarado",
+  "Amagá",
+  "Amaime",
+  "Amalfi",
+  "Ambalema",
+  "Anapoima",
+  "Ancuyá",
+  "Andagoya",
+  "Andalucía",
+  "Andes",
+  "Angelópolis",
+  "Angostura",
+  "Anolaima",
+  "Anorí",
+  "Anserma",
+  "Ansermanuevo",
+  "Antequera",
+  "Anzá",
+  "Anzoátegui",
+  "Apartadó",
+  "Apía",
+  "Apiay",
+  "Apulo",
+  "Aracataca",
+  "Aranzazu",
+  "Aratoca",
+  "Arauca",
+  "Arauquita",
+  "Arbeláez",
+  "Arboleda",
+  "Arboledas",
+  "Arboletes",
+  "Arcabuco",
+  "Arenal",
+  "Argelia",
+  "Arjona",
+  "Arma",
+  "Armenia",
+  "Armero",
+  "Arroyo de Piedra",
+  "Astrea",
+  "Ataco",
+  "Ayacucho",
+  "Ayapel",
+  "Azafranal",
+  "Badillo",
+  "Bagazal",
+  "Bajo del Limón",
+  "Bajo Tablazo",
+  "Balboa",
+  "Ballestas",
+  "Baranoa",
+  "Baraya",
+  "Barbacoas",
+  "Barbosa",
+  "Barcelona",
+  "Barichara",
+  "Barranca de Upía",
+  "Barrancabermeja",
+  "Barrancas",
+  "Barranco de Loba",
+  "Barranquilla",
+  "Barú",
+  "Bayunca",
+  "Becerril",
+  "Belalcázar",
+  "Belén",
+  "Belén de Los Andaquíes",
+  "Belén de Umbría",
+  "Belencito",
+  "Bellavista",
+  "Bello",
+  "Belmira",
+  "Berbeo",
+  "Berruecos",
+  "Betania",
+  "Betéitiva",
+  "Betulia",
+  "Bituima",
+  "Boavita",
+  "Bochalema",
+  "Bogotá",
+  "Bojacá",
+  "Bolívar",
+  "Bolivia",
+  "Bolombolo",
+  "Bonafont",
+  "Bonda",
+  "Boquerón",
+  "Bosconia",
+  "Boyacá",
+  "Briceño",
+  "Brisas del Hong Kong",
+  "Bruselas",
+  "Bucaramanga",
+  "Bucarasica",
+  "Buena Seña",
+  "Buenaventura",
+  "Buenavista",
+  "Buenos Aires",
+  "Buesaco",
+  "Buesaquillo",
+  "Bugalagrande",
+  "Buriticá",
+  "Busbanzá",
+  "Cabrera",
+  "Cabuya",
+  "Cáceres",
+  "Cachipay",
+  "Cáchira",
+  "Cacicazgo",
+  "Cácota",
+  "Caguán",
+  "Caicedo",
+  "Caicedonia",
+  "Caimito",
+  "Cajamarca",
+  "Cajapí",
+  "Cajete",
+  "Cajibío",
+  "Cajicá",
+  "Calamar",
+  "Calarcá",
+  "Caldas",
+  "Caldas Viejo",
+  "Caldono",
+  "Calibío",
+  "Caloto",
+  "Cambao",
+  "Campamento",
+  "Campeche",
+  "Campo de La Cruz",
+  "Campoalegre",
+  "Campohermoso",
+  "Canalete Urbano",
+  "Candelaria",
+  "Candelilla",
+  "Cantagallo",
+  "Cañasgordas",
+  "Cañaveral",
+  "Cañaveral - Villanueva",
+  "Caparrapí",
+  "Capellanía",
+  "Capitanejo",
+  "Cáqueza",
+  "Caracolí",
+  "Caracolicito",
+  "Caramanta",
+  "Carcasí",
+  "Carepa",
+  "Carlosama",
+  "Carmen de Apicalá",
+  "Carmen de Carupa",
+  "Carolina",
+  "Carolina del Principe",
+  "Carrillo",
+  "Carrizal",
+  "Cartagena",
+  "Cartagena de Indias",
+  "Cartagena del Chairá",
+  "Cartago",
+  "Casabianca",
+  "Cascajal",
+  "Castilla",
+  "Castilla La Nueva",
+  "Catambuco",
+  "Caucasia",
+  "Cereté",
+  "Cerinza",
+  "Cerrito",
+  "Cerro de San Antonio",
+  "Cértegui",
+  "Chachagüí",
+  "Chaguaní",
+  "Chaparral",
+  "Charalá",
+  "Charquito",
+  "Chenche Asoleado",
+  "Chía",
+  "Chicoral",
+  "Chigorodó",
+  "Chimá",
+  "Chimichagua",
+  "Chinácota",
+  "Chinauta",
+  "Chinavita",
+  "Chinchiná",
+  "Chinú",
+  "Chipaque",
+  "Chipatá",
+  "Chipuelo Oriente",
+  "Chiquinquirá",
+  "Chiriguaná",
+  "Chiscas",
+  "Chita",
+  "Chitagá",
+  "Chitaraque",
+  "Chivatá",
+  "Chivolo",
+  "Chivor",
+  "Choachí",
+  "Chocontá",
+  "Chucunes",
+  "Cicuco",
+  "Ciénaga",
+  "Ciénaga de Oro",
+  "Cienaga Honda",
+  "Ciénega",
+  "Cimitarra",
+  "Circasia",
+  "Cisneros",
+  "Ciudad Bolívar",
+  "Clemencia",
+  "Coconuco",
+  "Cocorná",
+  "Coello",
+  "Coello - Cocora",
+  "Cogua",
+  "Colombia",
+  "Colomboy",
+  "Colón",
+  "Cómbita",
+  "Concepción",
+  "Concordia",
+  "Condoto",
+  "Consacá",
+  "Contadero",
+  "Contratación",
+  "Convención",
+  "Convenio",
+  "Copacabana",
+  "Coper",
+  "Córdoba",
+  "Corinto",
+  "Corozal",
+  "Corral de San Luis",
+  "Corralejas",
+  "Corrales",
+  "Coscuez",
+  "Costa Rica",
+  "Cota",
+  "Cotorra",
+  "Covarachía",
+  "Coveñas",
+  "Coyaima",
+  "Cravo Norte",
+  "Criollo",
+  "Crucero de Gualí",
+  "Cuatro Esquinas",
+  "Cuatro Vientos",
+  "Cubará",
+  "Cubarral",
+  "Cucaita",
+  "Cucunubá",
+  "Cúcuta",
+  "Cucutilla",
+  "Cuítiva",
+  "Cumaca",
+  "Cumaral",
+  "Cumbal",
+  "Cumbitara",
+  "Cunday",
+  "Cupiagua",
+  "Curillo",
+  "Curití",
+  "Currulao",
+  "Curumaní",
+  "Dabeiba",
+  "Dagua",
+  "Darién",
+  "Daza",
+  "Distracción",
+  "Doima",
+  "Dolores",
+  "Don Alonso",
+  "Donmatías",
+  "Doradal",
+  "Dosquebradas",
+  "Duitama",
+  "Durania",
+  "Ebéjico",
+  "El Bagre",
+  "El Banco",
+  "El Baura",
+  "El Bordo",
+  "El Cairo",
+  "El Carito",
+  "El Carmelo",
+  "El Carmen",
+  "El Carmen de Atrato",
+  "El Carmen de Bolívar",
+  "El Carmen de Chucurí",
+  "El Carmen de Viboral",
+  "El Castillo",
+  "El Centro",
+  "El Cerrito",
+  "El Charco",
+  "El Cocuy",
+  "El Colegio",
+  "El Copey",
+  "El Dificil",
+  "El Diviso",
+  "El Doce",
+  "El Doncello",
+  "El Dovio",
+  "El Encano",
+  "El Ermitaño",
+  "El Espinal",
+  "El Espino",
+  "El Estrecho",
+  "El Guamo",
+  "El Guásimo",
+  "El Hatico",
+  "El Jardín (Tamaná)",
+  "El Laurel",
+  "El Limón",
+  "El Llanito",
+  "El Llano",
+  "El Marfil",
+  "El Molino",
+  "El Morro",
+  "El Olivo",
+  "El Oratorio",
+  "El Palmar",
+  "El Palmar (El Chuzo)",
+  "El Paso",
+  "El Paujíl",
+  "El Peñol",
+  "El Peñón",
+  "El Pepino",
+  "El Piñal",
+  "El Piñón",
+  "El Pital",
+  "El Placer",
+  "El Playón",
+  "El Portal",
+  "El Porvenir",
+  "El Puente",
+  "El Queremal",
+  "El Remolino",
+  "El Reposo",
+  "El Retén",
+  "El Rosal",
+  "El Rosario",
+  "El Santuario",
+  "El Siete",
+  "El Tablazo",
+  "El Tablón de Gómez",
+  "El Tajo",
+  "El Tambo",
+  "El Tigre",
+  "El Totumo",
+  "El Trébol",
+  "El Tres",
+  "El Trique",
+  "El Triunfo",
+  "El Varal",
+  "El Viajano",
+  "El Zulia",
+  "Enciso",
+  "Entrerríos",
+  "Envigado",
+  "Espriella",
+  "Evitar",
+  "Facatativá",
+  "Falan",
+  "Felidia",
+  "Fenicia",
+  "Filadelfia",
+  "Filandia",
+  "Firavitoba",
+  "Flandes",
+  "Florencia",
+  "Floresta",
+  "Florián",
+  "Florida",
+  "Floridablanca",
+  "Fómeque",
+  "Fonseca",
+  "Fortalecillas",
+  "Fortul",
+  "Fosca",
+  "Fredonia",
+  "Fresno",
+  "Frías",
+  "Frontino",
+  "Fuentedeoro",
+  "Fundación",
+  "Fundadores",
+  "Funes",
+  "Funza",
+  "Fúquene",
+  "Fusagasugá",
+  "Gachalá",
+  "Gachancipá",
+  "Gachantivá",
+  "Gachetá",
+  "Gaitania",
+  "Galán",
+  "Galapa",
+  "Galeras",
+  "Galerazamba",
+  "Galíndez",
+  "Gama",
+  "Gamarra",
+  "Gámbita",
+  "Gámeza",
+  "Garagoa",
+  "Garzón",
+  "Gato Negro",
+  "Génova",
+  "Genoy",
+  "Gigante",
+  "Ginebra",
+  "Giraldo",
+  "Girardot",
+  "Girardota",
+  "Girón",
+  "Gómez Plata",
+  "González",
+  "Gramalote",
+  "Granada",
+  "Guaca",
+  "Guacamayal",
+  "Guacamayas",
+  "Guacarí",
+  "Guachavés",
+  "Guachené",
+  "Guachetá",
+  "Guachucal",
+  "Guacirco",
+  "Guadalajara de Buga",
+  "Guadalupe",
+  "Guaduas",
+  "Guaitarilla",
+  "Gualanday",
+  "Gualmatán",
+  "Guamal",
+  "Guamo",
+  "Guaranda",
+  "Guarato",
+  "Guarinocito",
+  "Guarne",
+  "Guarumo",
+  "Guasca",
+  "Guataca",
+  "Guatapé",
+  "Guataquí",
+  "Guatavita",
+  "Guateque",
+  "Guática",
+  "Guavatá",
+  "Guayabal",
+  "Guayabal de Síquima",
+  "Guayabetal",
+  "Guayacana",
+  "Guayatá",
+  "Guchipas",
+  "Güepsa",
+  "Güicán de La Sierra",
+  "Gutiérrez",
+  "Hatillo de Loba",
+  "Hato Corozal",
+  "Hato de Iglesia",
+  "Hato Grande",
+  "Hatonuevo",
+  "Heliconia",
+  "Herrán",
+  "Herrera",
+  "Herveo",
+  "Higueroncito",
+  "Hispania",
+  "Hobo",
+  "Holguín",
+  "Honda",
+  "Ibagué",
+  "Icononzo",
+  "Iguasitos",
+  "Iles",
+  "Imbilí",
+  "Imués",
+  "Inzá",
+  "Ipiales",
+  "Irra",
+  "Isabel López",
+  "Istmina",
+  "Itagüí",
+  "Ituango",
+  "Iza",
+  "Jambaló",
+  "Jamundí",
+  "Jardín",
+  "Jenesano",
+  "Jericó",
+  "Jerusalén",
+  "Jesús María",
+  "José María Hernández",
+  "Juan Arias",
+  "Juan de Acosta",
+  "Juan José",
+  "Juan Mina",
+  "Junín",
+  "Juntas",
+  "Kilómetro 11",
+  "Kilómetro 25",
+  "Kilómetro Dos y Medio",
+  "La Aguadita",
+  "La Apartada",
+  "La Arada",
+  "La Argentina",
+  "La Aurora",
+  "La Bella",
+  "La Belleza",
+  "La Boquilla",
+  "La Cabaña",
+  "La Calera",
+  "La Capilla",
+  "La Ceja",
+  "La Celia",
+  "La Chamba",
+  "La Chaparrera",
+  "La Colorada",
+  "La Cruz",
+  "La Cruzada",
+  "La Cumbre",
+  "La Dorada",
+  "La Esmeralda",
+  "La Esmeralda (Jujua)",
+  "La Esperanza",
+  "La Estrella",
+  "La Felisa",
+  "La Floresta",
+  "La Florida",
+  "La Fortuna",
+  "La Gloria",
+  "La Gran Vía",
+  "La Guafilla",
+  "La Habana",
+  "La Hormiga",
+  "La Jagua de Ibirico",
+  "La Jagua del Pilar",
+  "La Llanada",
+  "La Loma",
+  "La Magdalena",
+  "La Magola",
+  "La Marina",
+  "La Merced",
+  "La Mesa",
+  "La Montañita",
+  "La Niata",
+  "La Paila",
+  "La Palma",
+  "La Palmita",
+  "La Parroquia",
+  "La Paz",
+  "La Peña",
+  "La Pesquera",
+  "La Pintada",
+  "La Plata",
+  "La Plazuela",
+  "La Pradera",
+  "La Puerta",
+  "La Punta",
+  "La Salada",
+  "La Sierra",
+  "La Tablacita",
+  "La Tebaida",
+  "La Ulloa",
+  "La Unión",
+  "La Uvita",
+  "La Vega",
+  "La Victoria",
+  "La Virginia",
+  "La Ye",
+  "La Yopalosa",
+  "Labateca",
+  "Labranzagrande",
+  "Landázuri",
+  "Las Casitas",
+  "Las Guamas",
+  "Las Islas",
+  "Las Lajas",
+  "Las Peñas",
+  "Lebrija",
+  "Leiva",
+  "Lejanías",
+  "Lenguazaque",
+  "Lérida",
+  "Líbano",
+  "Liborina",
+  "Linares",
+  "Llanadas",
+  "Llanos de Cuiva",
+  "Llorente",
+  "Lloró",
+  "Lobo Guerrero",
+  "Loma de Arena",
+  "Loma de Simón",
+  "Los Andes",
+  "Los Córdobas",
+  "Los Gómez",
+  "Los Palmitos",
+  "Los Patios",
+  "Los Pondores",
+  "Los Santos",
+  "Lourdes",
+  "Luruaco",
+  "Macanal",
+  "Maceo",
+  "Machetá",
+  "Madrid",
+  "Magangué",
+  "Mahates",
+  "Maicao",
+  "Majagual",
+  "Majo",
+  "Málaga",
+  "Malagana",
+  "Malambo",
+  "Manatí",
+  "Manaure",
+  "Manaure Balcón del Cesar",
+  "Mandinguilla",
+  "Maní",
+  "Manizales",
+  "Manta",
+  "Mantagordal",
+  "Manzanares",
+  "Margarita",
+  "María La Baja",
+  "Mariangola",
+  "Marinilla",
+  "Maripí",
+  "Marmato",
+  "Marquetalia",
+  "Marsella",
+  "Marulanda",
+  "Matanza",
+  "Maya",
+  "Medellín",
+  "Medialuna",
+  "Medina",
+  "Melgar",
+  "Mercaderes",
+  "Minas",
+  "Mingueo",
+  "Miraflores",
+  "Miranda",
+  "Mistrató",
+  "Mocoa",
+  "Mocondino",
+  "Moctezuma",
+  "Mogotes",
+  "Mojarras",
+  "Molagavita",
+  "Molinero",
+  "Momil",
+  "Mondomo",
+  "Mongua",
+  "Monguí",
+  "Moniquirá",
+  "Montañita",
+  "Montebello",
+  "Montebonito",
+  "Montecristo",
+  "Montelíbano",
+  "Montenegro",
+  "Montería",
+  "Monterralo",
+  "Monterrey",
+  "Moñitos",
+  "Morales",
+  "Morelia",
+  "Morroa",
+  "Mosquera",
+  "Motavita",
+  "Murillo",
+  "Murindó",
+  "Mutatá",
+  "Mutiscua",
+  "Muzo",
+  "Nariño",
+  "Nátaga",
+  "Natagaima",
+  "Nechí",
+  "Necoclí",
+  "Neira",
+  "Neiva",
+  "Nemocón",
+  "Nilo",
+  "Nimaima",
+  "Nobsa",
+  "Nocaima",
+  "Norcasia",
+  "Norosí",
+  "Nóvita",
+  "Nueva Colonia",
+  "Nueva Esperanza",
+  "Nuevo Colón",
+  "Nunchía",
+  "Obando",
+  "Obonuco",
+  "Ocaña",
+  "Oiba",
+  "Oicatá",
+  "Olaya",
+  "Olaya Herrera",
+  "Olival",
+  "Onzaga",
+  "Oporapa",
+  "Orihueca",
+  "Orito",
+  "Orocué",
+  "Ortega",
+  "Ortigal",
+  "Ospina",
+  "Otanche",
+  "Otramina",
+  "Ovejas",
+  "Pachaquiaro",
+  "Pachavita",
+  "Pacho",
+  "Pácora",
+  "Padilla",
+  "Padua",
+  "Páez",
+  "Paicol",
+  "Pailitas",
+  "Paime",
+  "Paipa",
+  "Paispamba",
+  "Pajarito",
+  "Palangua Segundo Sector",
+  "Palermo",
+  "Palestina",
+  "Palmar de Varela",
+  "Palmira",
+  "Palmitas",
+  "Palo Mocho",
+  "Palocabildo",
+  "Palomino",
+  "Pamplona",
+  "Pamplonita",
+  "Pandi",
+  "Panqueba",
+  "Pantano de Vargas",
+  "Páramo",
+  "Paratebueno",
+  "Pasacaballos",
+  "Pasca",
+  "Paso Cusiana",
+  "Pastales Nuevo",
+  "Pastales Viejo",
+  "Patía",
+  "Patillal",
+  "Patio Bonito",
+  "Pauna",
+  "Payandé",
+  "Paz de Ariporo",
+  "Paz de Río",
+  "Pelaya",
+  "Pensilvania",
+  "Peña Negra",
+  "Peñalisa",
+  "Peñol",
+  "Peque",
+  "Pereira",
+  "Pesca",
+  "Pescadero",
+  "Pescador",
+  "Pie de Pato",
+  "Piedecuesta",
+  "Piedrancha",
+  "Piedras",
+  "Piedrasentada",
+  "Piendamó",
+  "Pijao",
+  "Pijiño",
+  "Pilcuan La Recta",
+  "Pinchote",
+  "Pinzón",
+  "Piojó",
+  "Pital",
+  "Pitalito",
+  "Pivijay",
+  "Pizarro",
+  "Planadas",
+  "Planeta Rica",
+  "Plato",
+  "Playa Mendoza",
+  "Playarrica",
+  "Policarpa",
+  "Polonia",
+  "Polonuevo",
+  "Ponedera",
+  "Pontezuela",
+  "Popayán",
+  "Pore",
+  "Portones",
+  "Potosí",
+  "Pradera",
+  "Prado",
+  "Prado - Sevilla",
+  "Presidente",
+  "Providencia",
+  "Pueblo Bello",
+  "Pueblo Nuevo",
+  "Pueblo Rico",
+  "Pueblorrico",
+  "Puebloviejo",
+  "Puente Boyacá",
+  "Puente Cusiana",
+  "Puente de Piedra",
+  "Puente Nacional",
+  "Puente Quetame",
+  "Puente Tierra",
+  "Puerres",
+  "Puerto Arango",
+  "Puerto Araujo",
+  "Puerto Asís",
+  "Puerto Bélgica",
+  "Puerto Berrío",
+  "Puerto Bogotá",
+  "Puerto Boyacá",
+  "Puerto Caicedo",
+  "Puerto Colombia",
+  "Puerto Concordia",
+  "Puerto Escondido",
+  "Puerto Gaitán",
+  "Puerto Giraldo",
+  "Puerto Gutiérrez",
+  "Puerto Guzmán",
+  "Puerto Leguízamo",
+  "Puerto Libertador",
+  "Puerto Libre",
+  "Puerto Lleras",
+  "Puerto López",
+  "Puerto Nare",
+  "Puerto Nariño",
+  "Puerto Nuevo",
+  "Puerto Olaya",
+  "Puerto Parra",
+  "Puerto Rico",
+  "Puerto Romero",
+  "Puerto Rondón",
+  "Puerto Salgar",
+  "Puerto Santander",
+  "Puerto Serviez",
+  "Puerto Tejada",
+  "Puerto Triunfo",
+  "Puerto Umbría",
+  "Puerto Valdivia",
+  "Puerto Wilches",
+  "Pulí",
+  "Pupiales",
+  "Puracé",
+  "Purificación",
+  "Purísima de La Concepción",
+  "Quebradanegra",
+  "Quetame",
+  "Quibdo",
+  "Quimbaya",
+  "Quinamayo",
+  "Quinchía",
+  "Quípama",
+  "Quipile",
+  "Quituro",
+  "Ragonvalia",
+  "Ramiriquí",
+  "Ráquira",
+  "Regidor",
+  "Remedio Pobre",
+  "Remedios",
+  "Remolino",
+  "Repelón",
+  "Restrepo",
+  "Retiro",
+  "Ricaurte",
+  "Ricaurte (Colosó)",
+  "Rincón Hondo",
+  "Rincón Santo Centro",
+  "Río de Oro",
+  "Río Frío",
+  "Río Viejo",
+  "Rioblanco",
+  "Riofrío",
+  "Riohacha",
+  "Rionegro",
+  "Riosucio",
+  "Risaralda",
+  "Rivera",
+  "Robles",
+  "Rocha",
+  "Roldanillo",
+  "Roncesvalles",
+  "Rondón",
+  "Rosas",
+  "Rotinet",
+  "Rovira",
+  "Sabana de Torres",
+  "Sabanagrande",
+  "Sabanalarga",
+  "Sabaneta",
+  "Saboyá",
+  "Sáchica",
+  "Sahagún",
+  "Saladoblanco",
+  "Salamina",
+  "Salazar de Las Palmas",
+  "Saldaña",
+  "Salento",
+  "Salgar",
+  "Salónica",
+  "Samacá",
+  "Samaná",
+  "Samaniego",
+  "Samaria",
+  "Sampués",
+  "Samuel Silverio",
+  "San Adolfo",
+  "San Agustín",
+  "San Alberto",
+  "San Andrés",
+  "San Andrés de Cuerquía",
+  "San Andrés de Sotavento",
+  "San Antero",
+  "San Antonio",
+  "San Antonio del Tequendama",
+  "San Bartolomé",
+  "San Benito",
+  "San Benito Abad",
+  "San Bernardo",
+  "San Bernardo de Bata",
+  "San Bernardo del Viento",
+  "San Calixto",
+  "San Carlos",
+  "San Carlos de Guaroa",
+  "San Cayetano",
+  "San Clemente",
+  "San Daniel",
+  "San Diego",
+  "San Eduardo",
+  "San Estanislao de Kostka",
+  "San Felipe",
+  "San Félix",
+  "San Fernando",
+  "San Francisco",
+  "San Francisco de La Sierra",
+  "San Gil",
+  "San Jacinto",
+  "San Jerónimo",
+  "San Joaquín",
+  "San José",
+  "San José de Ariguaní",
+  "San José de Isnos",
+  "San José de La Montaña",
+  "San José de Miranda",
+  "San José de Pare",
+  "San José de Uré",
+  "San José del Fragua",
+  "San José del Guaviare",
+  "San José del Nus",
+  "San Juan de Arama",
+  "San Juan de Mombita",
+  "San Juan de Pasto",
+  "San Juan de Rioseco",
+  "San Juan de Urabá",
+  "San Juan del Cesar",
+  "San Juan Nepomuceno",
+  "San Lorenzo",
+  "San Luis",
+  "San Luis de Gaceno",
+  "San Luis de Palenque",
+  "San Marcos",
+  "San Martín",
+  "San Martín de Loba",
+  "San Mateo",
+  "San Miguel",
+  "San Miguel de Sema",
+  "San Onofre",
+  "San Pablo",
+  "San Pablo de Borbur",
+  "San Pedro",
+  "San Pedro de Cartago",
+  "San Pedro de Iguaque",
+  "San Pedro de Los Milagros",
+  "San Pedro de Urabá",
+  "San Pelayo",
+  "San Rafael",
+  "San Raimundo",
+  "San Roque",
+  "San Sebastián",
+  "San Sebastián de Buenavista",
+  "San Sebastián de Mariquita",
+  "San Vicente",
+  "San Vicente de Chucurí",
+  "San Vicente del Caguán",
+  "San Zenón",
+  "Sandoná",
+  "Santa Ana",
+  "Santa Bárbara",
+  "Santa Bárbara de Pinto",
+  "Santa Catalina",
+  "Santa Cruz",
+  "Santa Cruz de Lorica",
+  "Santa Cruz de Mompóx",
+  "Santa Elena",
+  "Santa Fé de Antioquia",
+  "Santa Helena del Opón",
+  "Santa Isabel",
+  "Santa Lucía",
+  "Santa María",
+  "Santa Marta",
+  "Santa Rita",
+  "Santa Rosa",
+  "Santa Rosa de Cabal",
+  "Santa Rosa de Osos",
+  "Santa Rosa de Viterbo",
+  "Santa Rosa del Sur",
+  "Santa Rosita",
+  "Santa Sofía",
+  "Santa Teresa",
+  "Santa Verónica",
+  "Santafé de Morichal",
+  "Santana",
+  "Santander de Quilichao",
+  "Santandercito",
+  "Santiago",
+  "Santiago de Cali",
+  "Santiago de Tolú",
+  "Santiago Pérez",
+  "Santo Domingo",
+  "Santo Tomás",
+  "Santuario",
+  "Sapuyes",
+  "Saravena",
+  "Sardinata",
+  "Sasaima",
+  "Sativanorte",
+  "Sativasur",
+  "Segovia",
+  "Sesquilé",
+  "Sevilla",
+  "Siachoque",
+  "Sibaté",
+  "Sibundoy",
+  "Silos",
+  "Silvania",
+  "Silvia",
+  "Simacota",
+  "Simijaca",
+  "Simití",
+  "Sincé",
+  "Sincelejo",
+  "Sipí",
+  "Sitionuevo",
+  "Soacha",
+  "Soatá",
+  "Socha",
+  "Socorro",
+  "Socotá",
+  "Sogamoso",
+  "Soledad",
+  "Solita",
+  "Somondoco",
+  "Sonso",
+  "Sonsón",
+  "Sopetrán",
+  "Soplaviento",
+  "Sopó",
+  "Sora",
+  "Soracá",
+  "Sotaquirá",
+  "Sotomayor",
+  "Suaita",
+  "Suan",
+  "Suárez",
+  "Suaza",
+  "Subachoque",
+  "Subia",
+  "Sucre",
+  "Suesca",
+  "Supatá",
+  "Supía",
+  "Susa",
+  "Susacón",
+  "Sutamarchán",
+  "Sutatausa",
+  "Sutatenza",
+  "Tabio",
+  "Tadó",
+  "Taganga",
+  "Talaigua Nuevo",
+  "Tamalameque",
+  "Támara",
+  "Tame",
+  "Támesis",
+  "Taminango",
+  "Tangareal Carretera",
+  "Tangareal del Mira",
+  "Tangua",
+  "Tarazá",
+  "Tarqui",
+  "Tarso",
+  "Tasco",
+  "Tauramena",
+  "Tausa",
+  "Tello",
+  "Tena",
+  "Tenerife",
+  "Tenjo",
+  "Tenza",
+  "Teorama",
+  "Teruel",
+  "Tesalia",
+  "Tibacuy",
+  "Tibaná",
+  "Tibasosa",
+  "Tibirita",
+  "Tibú",
+  "Tierralta",
+  "Tilodirán",
+  "Timaná",
+  "Timba",
+  "Timbío",
+  "Tinjacá",
+  "Tipacoque",
+  "Titiribí",
+  "Tobia",
+  "Toca",
+  "Tocaima",
+  "Tocancipá",
+  "Togüí",
+  "Toledo",
+  "Tolú Viejo",
+  "Tópaga",
+  "Topaipí",
+  "Toribío",
+  "Torno Rojo",
+  "Toro",
+  "Tota",
+  "Totoró",
+  "Tres Esquinas",
+  "Trinidad",
+  "Trujillo",
+  "Tubará",
+  "Tuchín",
+  "Tucurinca",
+  "Tudela",
+  "Tuluá",
+  "Tumaco",
+  "Tunía",
+  "Tunja",
+  "Tununguá",
+  "Túquerres",
+  "Turbaco",
+  "Turbaná",
+  "Turbo",
+  "Turmequé",
+  "Tuta",
+  "Tutazá",
+  "Tutunendó",
+  "Ubalá",
+  "Ubaque",
+  "Ulloa",
+  "Une",
+  "Unete",
+  "Unguía",
+  "Uramita",
+  "Uríbe Uríbe",
+  "Uribia",
+  "Urrao",
+  "Urumita",
+  "Usiacurí",
+  "Vado Real",
+  "Valdivia",
+  "Valencia",
+  "Valencia de Jesus",
+  "Valencia La Paz",
+  "Valle de Gaira",
+  "Valle de San José",
+  "Valle de San Juan",
+  "Valledupar",
+  "Valparaíso",
+  "Vegachí",
+  "Vegalarga",
+  "Vélez",
+  "Velú",
+  "Venadillo",
+  "Venecia",
+  "Ventaquemada",
+  "Vergara",
+  "Versalles",
+  "Vianí",
+  "Victoria",
+  "Vijes",
+  "Villa Caro",
+  "Villa Carola",
+  "Villa Colombia",
+  "Villa de Leyva",
+  "Villa de San Diego de Ubaté",
+  "Villa del Rosario",
+  "Villa del Socorro",
+  "Villa Fátima",
+  "Villa Gorgona",
+  "Villa Rica",
+  "Villagarzón",
+  "Villagómez",
+  "Villahermosa",
+  "Villamaría",
+  "Villanueva",
+  "Villapinzón",
+  "Villarestrepo",
+  "Villarrica",
+  "Villavicencio",
+  "Villavieja",
+  "Villeta",
+  "Viotá",
+  "Viracachá",
+  "Vistahermosa",
+  "Viterbo",
+  "Yacopí",
+  "Yacuanquer",
+  "Yaguará",
+  "Yalí",
+  "Yarumal",
+  "Yolombó",
+  "Yondo",
+  "Yopal",
+  "Yotoco",
+  "Yumbo",
+  "Yuto",
+  "Zambrano",
+  "Zapatoca",
+  "Zaragoza",
+  "Zarzal",
+  "Zetaquira",
+  "Zipacón",
+  "Zipaquirá",
+  "Zuluaga",
+  "Zungo Carretera"
+];
+
+function initCityAutocomplete() {
+    const input = document.getElementById('cprealert-city');
+    const list  = document.getElementById('cprealert-city-list');
+    if (!input || !list) return;
+
+    let activeIdx = -1;
+
+    function showSuggestions(query) {
+        const q = query.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        const hits = COLOMBIA_CITIES.filter(c =>
+            c.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').includes(q)
+        ).slice(0, 10);
+
+        list.innerHTML = '';
+        activeIdx = -1;
+        if (hits.length === 0) { list.classList.remove('open'); return; }
+
+        hits.forEach((city, i) => {
+            const li = document.createElement('li');
+            li.textContent = city;
+            li.dataset.idx = i;
+            li.addEventListener('mousedown', e => {
+                e.preventDefault();
+                input.value = city;
+                list.classList.remove('open');
+            });
+            list.appendChild(li);
+        });
+        list.classList.add('open');
+    }
+
+    input.addEventListener('input', function() {
+        const v = this.value.trim();
+        if (v.length < 3) { list.classList.remove('open'); return; }
+        showSuggestions(v);
+    });
+
+    input.addEventListener('keydown', function(e) {
+        const items = list.querySelectorAll('li');
+        if (!items.length) return;
+        if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            activeIdx = Math.min(activeIdx + 1, items.length - 1);
+        } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            activeIdx = Math.max(activeIdx - 1, 0);
+        } else if (e.key === 'Enter' && activeIdx >= 0) {
+            e.preventDefault();
+            input.value = items[activeIdx].textContent;
+            list.classList.remove('open');
+            return;
+        } else if (e.key === 'Escape') {
+            list.classList.remove('open');
+            return;
+        } else { return; }
+        items.forEach((li, i) => li.classList.toggle('ac-active', i === activeIdx));
+        if (activeIdx >= 0) items[activeIdx].scrollIntoView({ block: 'nearest' });
+    });
+
+    input.addEventListener('blur', function() {
+        setTimeout(() => list.classList.remove('open'), 150);
+    });
+}
+
+function initOfficePickupCheckbox() {
+    const chk  = document.getElementById('cprealert-office-pickup');
+    const city = document.getElementById('cprealert-city');
+    const addr = document.getElementById('cprealert-delivery-address');
+    const info = document.getElementById('cprealert-office-info');
+    if (!chk || !city || !addr) return;
+
+    chk.addEventListener('change', function() {
+        if (this.checked) {
+            const officeCity = (state.settings && state.settings.officeCity)  || 'Bogotá';
+            const officeAddr = (state.settings && state.settings.officeAddress) || '';
+            city.value = officeCity;
+            city.readOnly = true;
+            city.style.background = 'var(--bg-app)';
+            city.style.color = 'var(--text-muted)';
+            addr.value = officeAddr;
+            addr.readOnly = true;
+            addr.style.background = 'var(--bg-app)';
+            addr.style.color = 'var(--text-muted)';
+            if (info) {
+                info.style.display = 'block';
+                info.textContent = officeAddr
+                    ? 'Dirección: ' + officeAddr
+                    : 'Dirección de oficina no configurada (admin debe configurarla en Ajustes > Empresa).';
+            }
+        } else {
+            city.readOnly = false;
+            city.style.background = '';
+            city.style.color = '';
+            city.value = (loggedUser && loggedUser.city) ? loggedUser.city : '';
+            addr.readOnly = false;
+            addr.style.background = '';
+            addr.style.color = '';
+            addr.value = (loggedUser && loggedUser.address) ? loggedUser.address : '';
+            if (info) info.style.display = 'none';
+        }
+    });
+}
+
+// ── Shipping type cards (prealerta) ───────────────────────────────────────
+function renderShippingTypeCards() {
+    const container = document.getElementById('shipping-type-cards');
+    const hiddenInput = document.getElementById('cprealert-shipping-type');
+    if (!container || !hiddenInput) return;
+
+    // Build options from providers + fallback
+    const TYPES = [
+        {
+            value: 'Persona Natural',
+            label: '🏠 Persona Natural',
+            color: '#6366f1',
+            getAddress: () => {
+                const p = (state.providers || []).find(x =>
+                    x.estado === 'activo' &&
+                    !(x.alias||'').toLowerCase().includes('business') &&
+                    (x.pais||'').toLowerCase().includes('estados') || (x.pais||'').toLowerCase().includes('usa') || (x.pais||'').toLowerCase().includes('miami')
+                ) || (state.providers || []).find(x =>
+                    x.estado === 'activo' && (x.alias||'').toLowerCase().includes('express')
+                );
+                return p && p.direccion ? p.direccion : '8524 NW 61st ST, Suite 105 · Miami, FL 33195';
+            }
+        },
+        {
+            value: 'Corporativo',
+            label: '🏢 Corporativo',
+            color: '#f97316',
+            getAddress: () => {
+                const p = (state.providers || []).find(x =>
+                    x.estado === 'activo' && (x.alias||'').toLowerCase().includes('business')
+                );
+                return p && p.direccion ? p.direccion : '8524 NW 61st ST, Suite 105 · Miami, FL 33195';
+            }
+        }
+    ];
+
+    container.innerHTML = '';
+    hiddenInput.value = '';
+
+    TYPES.forEach(type => {
+        const address = type.getAddress();
+        const shortName = loggedUser ? (loggedUser.name || '').split(' ')[0] : 'Tu Nombre';
+        const lockerCode = loggedUser ? loggedUser.lockerCode : 'PAKKI00000';
+        const fullAddress = `${shortName} [${lockerCode}]\n${address}`;
+
+        const card = document.createElement('label');
+        card.style.cssText = `display:block; border:1.5px solid var(--border-color); border-radius:10px; padding:0.85rem 1rem; cursor:pointer; transition:all 0.15s;`;
+        card.innerHTML = `
+            <div style="display:flex; align-items:flex-start; gap:0.75rem;">
+                <input type="radio" name="shipping-type-radio" value="${type.value}"
+                    style="margin-top:0.25rem; accent-color:${type.color}; width:1rem; height:1rem; flex-shrink:0;">
+                <div style="flex:1; min-width:0;">
+                    <strong style="color:${type.color}; font-size:0.88rem;">${type.label}</strong>
+                    <pre style="margin:0.4rem 0 0; font-family:inherit; font-size:0.78rem; color:var(--text-muted);
+                                background:var(--bg-app); border-radius:6px; padding:0.5rem 0.6rem;
+                                white-space:pre-wrap; word-break:break-word;">${fullAddress}</pre>
+                </div>
+            </div>`;
+
+        const radio = card.querySelector('input[type="radio"]');
+        radio.addEventListener('change', () => {
+            if (radio.checked) {
+                hiddenInput.value = type.value;
+                hiddenInput.setCustomValidity('');
+                container.querySelectorAll('label').forEach(l =>
+                    l.style.borderColor = 'var(--border-color)');
+                card.style.borderColor = type.color;
+                card.style.background = type.color + '12';
+            }
+        });
+        container.appendChild(card);
+    });
+}
+
+// ── Edit / Delete prealert (client) ──────────────────────────────────────
+Object.assign(clientApp, {
+    openEditPrealert: function(preId) {
+        const pre = (state.prealerts || []).find(p => String(p.id) === String(preId));
+        if (!pre) return;
+        document.getElementById('edit-pre-id').value = pre.id;
+        document.getElementById('edit-pre-tracking').value = pre.tracking || '';
+        document.getElementById('edit-pre-store').value = pre.store || '';
+        document.getElementById('edit-pre-weight').value = pre.weightLbs || '';
+        document.getElementById('edit-pre-desc').value = pre.description || '';
+        document.getElementById('edit-pre-value').value = pre.value || '';
+        document.getElementById('edit-pre-city').value = pre.deliveryCity || '';
+        document.getElementById('edit-pre-address').value = pre.deliveryAddress || '';
+        this.openModal('modal-edit-prealert');
+    },
+
+    handleSavePrealertEdit: async function() {
+        const preId   = document.getElementById('edit-pre-id').value;
+        const tracking = document.getElementById('edit-pre-tracking').value.trim();
+        const desc     = document.getElementById('edit-pre-desc').value.trim();
+        const value    = parseFloat(document.getElementById('edit-pre-value').value);
+        if (!tracking || !desc || isNaN(value)) {
+            alert('Por favor completa los campos obligatorios.');
+            return;
+        }
+        const updates = {
+            tracking,
+            store:           document.getElementById('edit-pre-store').value.trim() || null,
+            weightLbs:       parseInt(document.getElementById('edit-pre-weight').value) || null,
+            description:     desc,
+            value,
+            deliveryCity:    document.getElementById('edit-pre-city').value.trim() || null,
+            deliveryAddress: document.getElementById('edit-pre-address').value.trim() || null,
+        };
+        if (useSupabase) {
+            const { error } = await supabaseClient.from('prealerts').update(updates).eq('id', preId);
+            if (error) { alert(`Error al guardar: ${error.message}`); return; }
+        }
+        const idx = (state.prealerts || []).findIndex(p => String(p.id) === String(preId));
+        if (idx !== -1) Object.assign(state.prealerts[idx], updates);
+        if (!useSupabase) saveStateLocal();
+        this.closeModal('modal-edit-prealert');
+        this.renderPrealerts();
+    },
+
+    handleDeletePrealert: async function(preId) {
+        if (!confirm('¿Eliminar esta prealerta? Esta acción no se puede deshacer.')) return;
+        if (useSupabase) {
+            const { error } = await supabaseClient.from('prealerts').delete().eq('id', preId);
+            if (error) { alert(`Error al eliminar: ${error.message}`); return; }
+        }
+        state.prealerts = (state.prealerts || []).filter(p => String(p.id) !== String(preId));
+        if (!useSupabase) saveStateLocal();
+        this.renderPrealerts();
+    },
+});
